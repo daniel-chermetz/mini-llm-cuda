@@ -2,16 +2,29 @@
 
 #define dim 768
 #define dimPairs 384
-#define attnHeads 4
-#define headDim 192
+#define attnHeads 12
+#define headDim 64
 #define ropeDenomBase 10000
-#define ffnDimMultiplier 4
+#define ffnDimMultiplier 4 // to remove
 #define ffnDim 3072
 #define transformers 16
 #define maxL 1280
 #define vocabSize 21632
 
-#define TRAINING_BATCH_SIZE 8
+// Batch size of the stories-only training path (CONFIG_MIXED_BATCHES = false).
+#define TRAINING_BATCH_SIZE_STORIES_ONLY 8
+
+// Mixed training batches (training_orchestrator.cu). When true, stories are mixed with
+// story summaries and book material, whatever TRAINING_BATCH_SIZE_STORIES_ONLY says:
+//   - every batch: 4 story summaries + 1 story reverse summary
+//   - 2 of every 3 batches: + 6 stories
+//   - 1 of every 3 batches: + 5 stories + book sequences, the book task cycling round robin
+//     A (1 book excerpt), B (4 book excerpt summaries) and C (1 book reverse summary)
+// The gradients are always averaged over 8, whatever the number of sequences trained.
+constexpr bool CONFIG_MIXED_BATCHES = true;
+
+// Number of sequences the optimizer averages each batch's summed gradients over.
+#define TRAINING_BATCH_SIZE (CONFIG_MIXED_BATCHES ? 8 : TRAINING_BATCH_SIZE_STORIES_ONLY)
 
 // Architecture configuration flags
 // The preprocessor substitutes these with the literal true/false at compile time,
@@ -76,10 +89,11 @@ constexpr bool CONFIG_ROPE = false;
 // index 0, the last transformer in forward order) and softmax at odd indices (ending at
 // index 15, the first transformer in forward order).
 constexpr int CONFIG_LINEAR_ATTN_by_tIndex[transformers] = {
-     0, -1,  1, -1,       // 0..3
-     2, -1,  3, -1,       // 4..7
-     4, -1,  5, -1,       // 8..11
-     6, -1,  7, -1        // 12..15
+     -1,  0,  -1,   1,       // 0..3
+      2, -1,   3,   4,       // 4..7
+     -1,  5,   6,  -1,       // 8..11
+      7,  8,  -1,   9,       // 12..15
+    // 10, -1,  11,  12        // 16..19
 };
 
 constexpr int countLinearAttnLayers() {

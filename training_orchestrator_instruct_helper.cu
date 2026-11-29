@@ -30,6 +30,10 @@
 #define INSTRUCT_TOK_ARROW    ">"
 #define INSTRUCT_TOK_PLUS     "+"
 #define INSTRUCT_TOK_NEWLINE  "\n"
+#define INSTRUCT_TOK_BOOK     " book"
+#define INSTRUCT_TOK_SUMMARY  " su"
+#define INSTRUCT_TOK_REVERSE  " r"
+#define INSTRUCT_TOK_SPACE    " "
 
 // ============================================================================
 // CATEGORY METADATA
@@ -353,4 +357,55 @@ int instructBuildTokens(cJSON* instructRoot, int storyIndexInFile, int* outToken
 
     free(entries);
     return count;
+}
+
+int instructBuildBookTokens(char* const* titleTokens, int numTitleTokens, int* outTokens, int maxTokens) {
+    if (!titleTokens || numTitleTokens <= 0 || !outTokens || maxTokens < numTitleTokens + 8) {
+        return -1;
+    }
+    // Unlike story element values, a missing title token would silently change the
+    // book's prompt, so it is an error rather than a skipped token.
+    for (int t = 0; t < numTitleTokens; t++) {
+        if (vocabLookup(titleTokens[t]) < 0) {
+            printf("Error: book title token '%s' not found in vocabulary.\n", titleTokens[t]);
+            return -1;
+        }
+    }
+
+    int count = 0;
+    emitToken(INSTRUCT_TOK_OPEN, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_OPEN, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_BOOK, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_ARROW, outTokens, &count, maxTokens);
+    for (int t = 0; t < numTitleTokens; t++) {
+        emitToken(titleTokens[t], outTokens, &count, maxTokens);
+    }
+    emitToken(INSTRUCT_TOK_CLOSE, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_CLOSE, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_NEWLINE, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_NEWLINE, outTokens, &count, maxTokens);
+    return (count == numTitleTokens + 8) ? count : -1;
+}
+
+int instructBuildSummaryTaskTokens(bool reverse, const int* contentTokens, int numContentTokens,
+                                   int* outTokens, int maxTokens) {
+    int numPromptTokens = numContentTokens + (reverse ? 8 : 7);
+    if (!contentTokens || numContentTokens <= 0 || !outTokens || maxTokens < numPromptTokens) {
+        return -1;
+    }
+
+    int count = 0;
+    emitToken(INSTRUCT_TOK_OPEN, outTokens, &count, maxTokens);
+    if (reverse) {
+        emitToken(INSTRUCT_TOK_REVERSE, outTokens, &count, maxTokens);
+    }
+    emitToken(INSTRUCT_TOK_SUMMARY, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_ARROW, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_SPACE, outTokens, &count, maxTokens);
+    memcpy(outTokens + count, contentTokens, (size_t)numContentTokens * sizeof(int));
+    count += numContentTokens;
+    emitToken(INSTRUCT_TOK_CLOSE, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_NEWLINE, outTokens, &count, maxTokens);
+    emitToken(INSTRUCT_TOK_NEWLINE, outTokens, &count, maxTokens);
+    return (count == numPromptTokens) ? count : -1;
 }

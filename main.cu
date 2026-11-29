@@ -1,7 +1,7 @@
 /*
 nvcc main.cu ./cJSON/cJSON.c inference.cu inference_ple.cu load_model.cu network_globals.cu training.cu training_ple.cu \
      inference_orchestrator.cu memory_allocation.cu linear_attention.cu training_linear_attention.cu \
-     training_orchestrator.cu training_orchestrator_instruct_helper.cu optimizer.cu random_weights.cu save_model.cu \
+     training_orchestrator.cu training_orchestrator_instruct_helper.cu training_orchestrator_materials_helper.cu optimizer.cu random_weights.cu save_model.cu \
      -o mini_llm_cuda \
      -lcublas -lcurand \
      -arch=sm_86
@@ -9,7 +9,7 @@ nvcc main.cu ./cJSON/cJSON.c inference.cu inference_ple.cu load_model.cu network
 /*
 nvcc main.cu ./cJSON/cJSON.c inference.cu inference_ple.cu load_model.cu network_globals.cu training.cu training_ple.cu \
      inference_orchestrator.cu memory_allocation.cu linear_attention.cu training_linear_attention.cu \
-     training_orchestrator.cu training_orchestrator_instruct_helper.cu optimizer.cu random_weights.cu save_model.cu \
+     training_orchestrator.cu training_orchestrator_instruct_helper.cu training_orchestrator_materials_helper.cu optimizer.cu random_weights.cu save_model.cu \
      -o mini_llm_cuda \
      -lcublas -lcurand \
      -arch=sm_89
@@ -17,7 +17,7 @@ nvcc main.cu ./cJSON/cJSON.c inference.cu inference_ple.cu load_model.cu network
 /*
 nvcc main.cu ./cJSON/cJSON.c inference.cu inference_ple.cu load_model.cu network_globals.cu training.cu training_ple.cu \
      inference_orchestrator.cu memory_allocation.cu linear_attention.cu training_linear_attention.cu \
-     training_orchestrator.cu training_orchestrator_instruct_helper.cu optimizer.cu random_weights.cu save_model.cu \
+     training_orchestrator.cu training_orchestrator_instruct_helper.cu training_orchestrator_materials_helper.cu optimizer.cu random_weights.cu save_model.cu \
      -o mini_llm_cuda \
      -lcublas -lcurand \
      -arch=sm_120

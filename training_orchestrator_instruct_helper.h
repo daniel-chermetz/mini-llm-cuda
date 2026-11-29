@@ -39,3 +39,21 @@ cJSON* instructLoadFile(int fileIndex);
 //   maxTokens        : capacity of outTokens
 // Returns the number of tokens written (>= 0), or -1 on error.
 int instructBuildTokens(cJSON* instructRoot, int storyIndexInFile, int* outTokens, int maxTokens);
+
+// Build the instruct token-index sequence for a book, in the same format as a story's:
+//   [ [ " book" > <title tokens> ] ] \n \n
+//   titleTokens    : the book's title tokens (from tokenized_books/book_names_manifest.json)
+//   numTitleTokens : number of title tokens
+//   outTokens      : output buffer that receives vocabulary token indices
+//   maxTokens      : capacity of outTokens (needs numTitleTokens + 8)
+// Returns the number of tokens written, or -1 on error (e.g. a title token not in the vocabulary).
+int instructBuildBookTokens(char* const* titleTokens, int numTitleTokens, int* outTokens, int maxTokens);
+
+// Build the instruct token-index sequence of a book summary task, with the given content
+// (vocabulary indices) inside the prompt:
+//   reverse = false (summarize):        [ " su" > " " <content: excerpt> ] \n \n
+//   reverse = true  (reverse summary):  [ " r" " su" > " " <content: summary> ] \n \n
+// The trained part (the summary, or the excerpt) follows the prompt.
+// Returns the number of tokens written, or -1 if they don't fit in maxTokens.
+int instructBuildSummaryTaskTokens(bool reverse, const int* contentTokens, int numContentTokens,
+                                   int* outTokens, int maxTokens);

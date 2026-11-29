@@ -65,12 +65,12 @@ void initializeLinearAttnWeights(float range, unsigned long seed) {
         initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->alpha_weights, size, range, seed++);
         initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->beta_weights, size, range, seed++);
 
-        // Causal conv taps (dim x 4): PyTorch Conv1d default bound 1/sqrt(kernel size)
+        // Causal conv taps (dim x 4): like the other projections (as Gated DeltaNet's N(0, 0.02))
         size = dim * 4;
         numBlocks = (size + threadsPerBlock - 1) / threadsPerBlock;
-        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_key_weights, size, 0.5f, seed++);
-        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_query_weights, size, 0.5f, seed++);
-        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_value_weights, size, 0.5f, seed++);
+        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_key_weights, size, range, seed++);
+        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_query_weights, size, range, seed++);
+        initRandomWeights<<<numBlocks, threadsPerBlock>>>(weights->conv_value_weights, size, range, seed++);
 
         initLinearAttnGateWeights<<<1, attnHeads>>>(weights->alpha_to_gate_by_head_weights, weights->alpha_to_gate_bias_by_head_weights, seed++);
     }

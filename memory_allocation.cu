@@ -428,8 +428,8 @@ static void allocatePLETrainingMemory() {
     }
 
     // Unique token indices touched across a batch (host + device). Bounded above by the
-    // total number of token positions that can appear in one batch.
-    size_t uniqueTokens_size = (size_t)TRAINING_BATCH_SIZE * TOKENS_PER_STORY * sizeof(int);
+    // vocabulary size (a mixed batch can hold more sequences than TRAINING_BATCH_SIZE).
+    size_t uniqueTokens_size = (size_t)vocabSize * sizeof(int);
     unique_seqTokenIndices_batch = (int*)malloc(uniqueTokens_size);
     cudaMalloc((void**)&unique_seqTokenIndices_batch_DEVICE, uniqueTokens_size);
 }

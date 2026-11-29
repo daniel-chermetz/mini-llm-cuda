@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "cJSON/cJSON.h"
 #include "network_meta.h"
@@ -20,6 +21,7 @@
 #include "training.h"
 #include "training_orchestrator.h"
 #include "training_orchestrator_instruct_helper.h"
+#include "training_orchestrator_materials_helper.h"
 #include "optimizer.h"
 #include "save_model.h"
 
@@ -66,6 +68,14 @@ static float* hostVocabSoftmax = nullptr;
 
 // Runtime flag: instruct prepending is active (config enabled AND metadata loaded).
 static bool instructActive = false;
+
+DataLoadTiming dataLoadTiming = {0, 0.0, 0.0, 0, 0.0};
+
+double wallClockSeconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -309,10 +319,14 @@ static int loadStoriesFromFile(const char* filePath, int fileIndex, int* numStor
     
     // Copy to device memory
     if (storiesLoaded > 0) {
+        // Syncing first keeps any wait for the GPU's earlier work out of the measured copy time.
+        cudaDeviceSynchronize();
+        double copyStart = wallClockSeconds();
         cudaMemcpy(trainingStoryTokens_DEVICE, hostTokenIndices, 
                    storiesLoaded * TOKENS_PER_STORY * sizeof(int), cudaMemcpyHostToDevice);
         cudaMemcpy(trainingStoryRightEndIndices_DEVICE, hostRightEndIndices,
                    storiesLoaded * sizeof(int), cudaMemcpyHostToDevice);
+        dataLoadTiming.storyFileGpuCopySeconds += wallClockSeconds() - copyStart;
         printf("Copied %d stories to GPU memory (slot size = %d tokens).\n", 
                storiesLoaded, TOKENS_PER_STORY);
     }
@@ -356,30 +370,35 @@ typedef struct {
 } SequenceLossResult;
 
 // Process a single sequence: run inference, compute loss, compute gradients
-// storyIndex:  index into the loaded stories (0-based)
+// hostTokens:     the sequence's L+1 token indices on the host
+// deviceTokens:   the same tokens on the device, or nullptr to upload them from hostTokens
+// leftStartIndex: first position that contributes gradients (last instruct token, or 0)
+// rightEndIndex:  last position that predicts a token
+// label / bodyLabel: names used in the prediction preview (e.g. "Story 12" / "story")
 // computeLoss: if true, compute (and return) the sequence loss
 // printTokens: if true, print a token-by-token prediction preview
 //              (only the first 20 and last 20 positions). Requires computeLoss.
 // Returns: total loss and number of predictions for this sequence
-static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool printTokens) {
-    // Get the rightEndIndex for this story (from host storage)
-    int rightEndIndex = hostRightEndIndices_storage[storyIndex];
+static SequenceLossResult processTokenSequence(const int* hostTokens, const int* deviceTokens,
+                                               int leftStartIndex, int rightEndIndex,
+                                               const char* label, const char* bodyLabel,
+                                               bool computeLoss, bool printTokens) {
     int L = rightEndIndex + 1;  // Number of positions for inference (0..rightEndIndex)
-    // First position that contributes gradients (last instruct token when instruct
-    // is active, otherwise 0).
-    int leftStartIndex = hostLeftStartIndices_storage[storyIndex];
     
-    // Calculate offset into trainingStoryTokens_DEVICE for this story
-    // Each story slot has TOKENS_PER_STORY (maxL+1) entries
-    int storyOffset = storyIndex * TOKENS_PER_STORY;
-    
-    // Copy this story's L+1 tokens to seqTokenIndices_DEVICE
+    // Copy the sequence's L+1 tokens to seqTokenIndices_DEVICE
     // Inference processes L positions (0..L-1 = 0..rightEndIndex)
     // Token at index L (= rightEndIndex+1) is the target for position rightEndIndex
-    cudaMemcpy(seqTokenIndices_DEVICE, 
-               trainingStoryTokens_DEVICE + storyOffset, 
-               (L + 1) * sizeof(int), 
-               cudaMemcpyDeviceToDevice);
+    if (deviceTokens != nullptr) {
+        cudaMemcpy(seqTokenIndices_DEVICE, deviceTokens, (L + 1) * sizeof(int), cudaMemcpyDeviceToDevice);
+    } else {
+        // A copy from (pageable) host memory waits for the GPU's earlier work anyway; syncing
+        // first keeps that wait out of the measured upload time.
+        cudaDeviceSynchronize();
+        double uploadStart = wallClockSeconds();
+        cudaMemcpy(seqTokenIndices_DEVICE, hostTokens, (L + 1) * sizeof(int), cudaMemcpyHostToDevice);
+        dataLoadTiming.sequencesUploaded++;
+        dataLoadTiming.sequenceUploadSeconds += wallClockSeconds() - uploadStart;
+    }
     
     // Run forward pass (inference) over L positions
     runInference(L);
@@ -389,11 +408,8 @@ static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool
     
     // Compute loss only when requested (avoids costly device-to-host copy every iteration)
     if (computeLoss) {
-        // Copy token indices to host (needed for target lookup)
-        cudaMemcpy(seqTokenIndices, 
-                   trainingStoryTokens_DEVICE + storyOffset, 
-                   (L + 1) * sizeof(int), 
-                   cudaMemcpyDeviceToHost);
+        // Token indices on the host (needed for target lookup)
+        memcpy(seqTokenIndices, hostTokens, (L + 1) * sizeof(int));
         
         // Allocate softmax buffer if needed (allocated at maxL capacity)
         if (hostVocabSoftmax == nullptr) {
@@ -407,14 +423,23 @@ static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool
         int previewHeadEnd = leftStartIndex + 20;      // print positions [leftStartIndex, leftStartIndex+20)
         int previewTailStart = rightEndIndex - 19;     // print positions [rightEndIndex-19, rightEndIndex]
         if (printTokens) {
-            printf("\n--- Story %d prediction preview (first & last 20 of %d positions) ---\n",
-                   storyIndex, rightEndIndex - leftStartIndex + 1);
+            printf("\n--- %s prediction preview (first & last 20 of %d positions) ---\n",
+                   label, rightEndIndex - leftStartIndex + 1);
             
             // Log the instruct prefix (positions 0..leftStartIndex-1) before the story
-            // tokens. These positions are context only (not trained), shown here in full.
+            // tokens. These positions are context only (not trained), shown here in full,
+            // except for long prompts (the book summary tasks), shortened to their first
+            // and last 20 positions.
             if (leftStartIndex > 0) {
                 printf("[instruct prefix, %d tokens]\n", leftStartIndex);
+                bool shortenPrefix = leftStartIndex > 100;
                 for (int pos = 0; pos < leftStartIndex; pos++) {
+                    if (shortenPrefix && pos >= 20 && pos < leftStartIndex - 20) {
+                        if (pos == 20) {
+                            printf("   ... (%d prompt positions omitted) ...\n", leftStartIndex - 40);
+                        }
+                        continue;
+                    }
                     int curIdx = seqTokenIndices[pos];
                     int nextIdx = seqTokenIndices[pos + 1];
                     float p = hostVocabSoftmax[pos * vocabSize + nextIdx];
@@ -425,7 +450,7 @@ static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool
                     getDisplayToken(nextIdx, nextStr, sizeof(nextStr));
                     printf("%s --> %s (%.2f%%)\n", curStr, nextStr, p * 100.0f);
                 }
-                printf("[story]\n");
+                printf("[%s]\n", bodyLabel);
             }
         }
         
@@ -474,6 +499,95 @@ static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool
     return result;
 }
 
+// Process story `storyIndex` (0-based) of the currently loaded story file.
+// The instruct prefix (if any) is context only: gradients start at its last token.
+static SequenceLossResult processStorySequence(int storyIndex, const char* label, bool computeLoss, bool printTokens) {
+    int storyOffset = storyIndex * TOKENS_PER_STORY;
+    return processTokenSequence(hostStoryTokens_storage + storyOffset,
+                                trainingStoryTokens_DEVICE + storyOffset,
+                                hostLeftStartIndices_storage[storyIndex],
+                                hostRightEndIndices_storage[storyIndex],
+                                label, "story", computeLoss, printTokens);
+}
+
+static SequenceLossResult processSequence(int storyIndex, bool computeLoss, bool printTokens) {
+    char label[64];
+    snprintf(label, sizeof(label), "Story %d", storyIndex);
+    return processStorySequence(storyIndex, label, computeLoss, printTokens);
+}
+
+// ============================================================================
+// SHARED BATCH HELPERS
+// ============================================================================
+
+// CONFIG_PLE: unique token indices touched across a whole batch. Each sequence's tokens
+// (positions 0..rightEndIndex, matching grad_ple_embeddings) are added right after it is
+// processed, and the set is uploaded once before the optimizer step so the optimizer only
+// updates (and re-zeroes) the PLE embedding rows that actually received gradient.
+static char* pleTokenSeen = nullptr;
+static int pleUniqueTokenCount = 0;
+
+static void addSequenceToBatchUniqueTokens(const int* hostTokens, int rightEndIndex) {
+    if (pleTokenSeen == nullptr) {
+        pleTokenSeen = (char*)calloc(vocabSize, sizeof(char));
+    }
+    for (int pos = 0; pos <= rightEndIndex; pos++) {
+        int tok = hostTokens[pos];
+        if (tok >= 0 && tok < vocabSize && !pleTokenSeen[tok]) {
+            pleTokenSeen[tok] = 1;
+            unique_seqTokenIndices_batch[pleUniqueTokenCount++] = tok;
+        }
+    }
+}
+
+// Uploads the batch's unique tokens, resets the set for the next batch and returns the count.
+static int uploadBatchUniqueTokens(void) {
+    int uniqueCount = pleUniqueTokenCount;
+    // Reset only the flags we set (cheaper than clearing the whole vocab).
+    for (int i = 0; i < uniqueCount; i++) {
+        pleTokenSeen[unique_seqTokenIndices_batch[i]] = 0;
+    }
+    cudaMemcpy(unique_seqTokenIndices_batch_DEVICE, unique_seqTokenIndices_batch,
+               uniqueCount * sizeof(int), cudaMemcpyHostToDevice);
+    pleUniqueTokenCount = 0;
+    return uniqueCount;
+}
+
+// Final save if training produced work and the last iteration wasn't already a save point
+static void saveFinalModelWeights(int globalIterationCount) {
+    if (globalIterationCount > 0 && globalIterationCount % SAVE_EVERY_N_ITERATIONS != 0) {
+        char saveFilePath[256];
+        snprintf(saveFilePath, sizeof(saveFilePath), MODEL_SAVE_PATH, globalIterationCount);
+        printf("Saving final model weights at iteration %d...\n", globalIterationCount);
+        saveModelWeights(saveFilePath, globalIterationCount);
+    }
+}
+
+static void releaseTrainingHostStorage(void) {
+    if (hostVocabSoftmax != nullptr) {
+        free(hostVocabSoftmax);
+        hostVocabSoftmax = nullptr;
+    }
+    if (hostRightEndIndices_storage != nullptr) {
+        free(hostRightEndIndices_storage);
+        hostRightEndIndices_storage = nullptr;
+        hostRightEndIndices_count = 0;
+    }
+    if (hostLeftStartIndices_storage != nullptr) {
+        free(hostLeftStartIndices_storage);
+        hostLeftStartIndices_storage = nullptr;
+    }
+    if (hostStoryTokens_storage != nullptr) {
+        free(hostStoryTokens_storage);
+        hostStoryTokens_storage = nullptr;
+    }
+    
+    if (instructActive) {
+        instructCleanup();
+        instructActive = false;
+    }
+}
+
 // ============================================================================
 // MAIN TRAINING LOOP
 // ============================================================================
@@ -493,7 +607,320 @@ static float getLearningRate(int iteration) {
     return LR_START + progress * (LR_END - LR_START);
 }
 
+// ============================================================================
+// MIXED BATCH TRAINING LOOP (CONFIG_MIXED_BATCHES)
+// ============================================================================
+
+// Batch layout. The gradients are always averaged over TRAINING_BATCH_SIZE (8), whatever the
+// number of sequences actually trained:
+//   no-books batch: 6 stories + 4 story summaries + 1 story reverse summary
+//   books A batch:  5 stories + 4 story summaries + 1 story reverse summary + 1 book excerpt
+//   books B batch:  5 stories + 4 story summaries + 1 story reverse summary + 4 book excerpt summaries
+//   books C batch:  5 stories + 4 story summaries + 1 story reverse summary + 1 book reverse summary
+#define MIXED_BOOK_BATCH_EVERY 3          // every 3rd batch is a book batch
+#define MIXED_STORIES_PER_STORY_BATCH 6
+#define MIXED_STORIES_PER_BOOK_BATCH 5
+#define MIXED_MAX_MATERIAL_SEQUENCES_PER_BATCH (MAX_STORY_SUMMARY_SEQUENCES_PER_BATCH + MAX_BOOK_SEQUENCES_PER_BATCH)
+#define MIXED_MAX_SEQUENCES_PER_BATCH (MIXED_STORIES_PER_STORY_BATCH + MIXED_MAX_MATERIAL_SEQUENCES_PER_BATCH)
+
+static const char* bookTaskName(BookTask task) {
+    switch (task) {
+        case BOOK_TASK_WRITING:         return "books A";
+        case BOOK_TASK_EXCERPT_SUMMARY: return "books B";
+        case BOOK_TASK_REVERSE_SUMMARY: return "books C";
+        default:                        return "no books";
+    }
+}
+
+// What the trained part of a material sequence is, for the prediction preview.
+static const char* materialBodyLabel(MaterialTask task) {
+    switch (task) {
+        case MATERIAL_STORY_SUMMARY:
+        case MATERIAL_BOOK_SUMMARY:          return "summary";
+        case MATERIAL_STORY_REVERSE_SUMMARY: return "story";
+        case MATERIAL_BOOK_WRITING:          return "book";
+        case MATERIAL_BOOK_REVERSE_SUMMARY:  return "excerpt";
+        default:                             return "?";
+    }
+}
+
+// The story files of the story track, read in order as one continuous stream (so a batch
+// can span two files).
+typedef struct {
+    int nextFileIndex;       // next story file to load (1-based)
+    int loadedFileIndex;     // story file currently loaded (0 = none yet)
+    int numStoriesLoaded;    // stories in the loaded file
+    int nextStoryIndex;      // next story within the loaded file
+    int totalStoriesLoaded;
+    bool exhausted;          // no story files left
+} StoryStream;
+
+// Returns the index (within the loaded file) of the next story, loading the next story
+// file once the current one is used up; -1 when no story files are left.
+static int nextStoryFromStream(StoryStream* stream) {
+    while (stream->nextStoryIndex >= stream->numStoriesLoaded) {
+        if (stream->exhausted) {
+            return -1;
+        }
+        char filePath[512];
+        getStoriesFilePath(stream->nextFileIndex, filePath, sizeof(filePath));
+        if (!fileExists(filePath)) {
+            printf("No more story files found (checked %s).\n", filePath);
+            stream->exhausted = true;
+            return -1;
+        }
+
+        int fileIndex = stream->nextFileIndex++;
+        int numStoriesLoaded = 0;
+        cudaDeviceSynchronize();  // keeps the wait for the GPU's queued work out of the load time
+        double loadStart = wallClockSeconds();
+        if (loadStoriesFromFile(filePath, fileIndex, &numStoriesLoaded) != 0) {
+            printf("Error loading stories from %s, skipping to next file.\n", filePath);
+            continue;
+        }
+        double loadSeconds = wallClockSeconds() - loadStart;
+        dataLoadTiming.filesLoaded++;
+        dataLoadTiming.fileLoadSeconds += loadSeconds;
+        if (numStoriesLoaded == 0) {
+            printf("No valid stories in %s, skipping to next file.\n", filePath);
+            continue;
+        }
+
+        stream->loadedFileIndex = fileIndex;
+        stream->numStoriesLoaded = numStoriesLoaded;
+        stream->nextStoryIndex = 0;
+        stream->totalStoriesLoaded += numStoriesLoaded;
+        printf("Loaded %d stories from file %d in %.0f ms. Total processed so far: %d\n",
+               numStoriesLoaded, fileIndex, loadSeconds * 1000.0, stream->totalStoriesLoaded);
+
+        // Rest period after loading new JSON to let GPU cool down
+        printf("Resting for 10 seconds...\n");
+        sleep(10);
+    }
+    return stream->nextStoryIndex++;
+}
+
+// Batch n (1-based): n % 3 != 0 -> 6 stories; n % 3 == 0 -> 5 stories + book sequences, the
+// book task going A, B, C, A, ... over the book batches (batch 3: A, 6: B, 9: C, 12: A).
+// Every batch also trains 4 story summaries + 1 story reverse summary. Within a batch the
+// stories come first, then the story summaries, then the book sequences. Every batch counts
+// as TRAINING_BATCH_SIZE (8) sequences in the optimizer's gradient average.
+static int runMixedBatchTrainingLoop(void) {
+    printf("\n========================================\n");
+    printf("Starting Training Loop (mixed batches: stories + story summaries + books)\n");
+    printf("========================================\n\n");
+    
+    // Initialize instruct category metadata (used to build per-story prefixes).
+    if (USE_INSTRUCT_DATA) {
+        instructActive = (instructInit() == 0);
+        if (!instructActive) {
+            printf("Warning: Failed to initialize instruct metadata; disabling instruct prepend.\n");
+        }
+    }
+    materialsInit(TOKENIZED_STORIES_PATH);
+    
+    StoryStream stories = {1, 0, 0, 0, 0, false};
+    int globalIterationCount = 0;  // Track total optimizer steps
+    int previewTurn = 0;           // rotates the preview over the printed batches without books
+    double trainingStart = wallClockSeconds();
+    
+    // Global cumulative story loss (sampled: only from printed batches, as in the
+    // stories-only path, so "Batch loss" / "Global loss" stay comparable across runs)
+    double globalCumulativeLoss = 0.0;
+    long long globalCumulativePredictions = 0;
+    
+    // Cumulative loss per material task, over every material sequence trained
+    double materialCumulativeLoss[NUM_MATERIAL_TASKS] = {0.0};
+    long long materialCumulativePredictions[NUM_MATERIAL_TASKS] = {0};
+    int materialSequencesTrained[NUM_MATERIAL_TASKS] = {0};
+    
+    bool storiesLeft = true;
+    while (storiesLeft) {
+        int batchNumber = globalIterationCount + 1;
+        BookTask bookTask = BOOK_TASK_NONE;
+        if (batchNumber % MIXED_BOOK_BATCH_EVERY == 0) {
+            bookTask = (BookTask)((batchNumber / MIXED_BOOK_BATCH_EVERY - 1) % NUM_BOOK_TASKS);
+        }
+        int storySlots = (bookTask == BOOK_TASK_NONE) ? MIXED_STORIES_PER_STORY_BATCH : MIXED_STORIES_PER_BOOK_BATCH;
+        
+        // The batch's material sequences (trained after its stories): story summaries, then book material
+        MaterialSequence materials[MIXED_MAX_MATERIAL_SEQUENCES_PER_BATCH];
+        int numStorySummaries = materialsNextStorySummarySequences(materials);
+        int numBookMaterials = (bookTask != BOOK_TASK_NONE)
+            ? materialsNextBookSequences(bookTask, materials + numStorySummaries) : 0;
+        int numMaterials = numStorySummaries + numBookMaterials;
+        
+        // Determine if we should print this batch (every N batches)
+        bool shouldPrintThisBatch = (globalIterationCount % PRINT_EVERY_N_BATCHES == 0);
+        
+        // The sequence whose token-by-token preview is printed: the last book sequence in book
+        // batches; otherwise, in turn, the last story, the story summary and the story reverse summary.
+        int previewSequence = -1;
+        if (shouldPrintThisBatch) {
+            printf("\n==== Batch %d: %d stories + %d other sequences (%s) [iter %d] ====\n",
+                   batchNumber, storySlots, numMaterials, bookTaskName(bookTask), batchNumber);
+            previewSequence = storySlots - 1;
+            if (numBookMaterials > 0) {
+                previewSequence = storySlots + numMaterials - 1;
+            } else {
+                int turn = previewTurn++ % 3;
+                MaterialTask wanted = (turn == 1) ? MATERIAL_STORY_SUMMARY : MATERIAL_STORY_REVERSE_SUMMARY;
+                for (int m = 0; m < numStorySummaries && turn > 0; m++) {
+                    if (materials[m].task == wanted) {
+                        previewSequence = storySlots + m;
+                    }
+                }
+            }
+        }
+        
+        // Per-sequence losses for printable batches (printed together after the
+        // token preview, so they are easy to read without story data in between).
+        char sequenceLabels[MIXED_MAX_SEQUENCES_PER_BATCH][192];
+        float sequenceAvgLoss[MIXED_MAX_SEQUENCES_PER_BATCH];
+        int sequenceNumPreds[MIXED_MAX_SEQUENCES_PER_BATCH];
+        int numSequences = 0;
+        
+        // Stories only
+        double batchTotalLoss = 0.0;
+        int batchTotalPredictions = 0;
+        
+        for (int slot = 0; slot < storySlots; slot++) {
+            int storyIndex = nextStoryFromStream(&stories);
+            if (storyIndex < 0) {
+                storiesLeft = false;
+                break;
+            }
+            
+            // Compute loss for every story in a printable batch
+            char* label = sequenceLabels[numSequences];
+            snprintf(label, sizeof(sequenceLabels[0]), "Story %d (file %d)", storyIndex, stories.loadedFileIndex);
+            SequenceLossResult seqResult = processStorySequence(storyIndex, label, shouldPrintThisBatch,
+                                                                slot == previewSequence);
+            
+            // Accumulate gradients (reset on first sequence in batch)
+            accumulateGradientsFromLastTrainingStep(numSequences == 0);
+            if (CONFIG_PLE) {
+                addSequenceToBatchUniqueTokens(hostStoryTokens_storage + storyIndex * TOKENS_PER_STORY,
+                                               hostRightEndIndices_storage[storyIndex]);
+            }
+            
+            batchTotalLoss += seqResult.totalLoss;
+            batchTotalPredictions += seqResult.numPredictions;
+            sequenceAvgLoss[numSequences] = (seqResult.numPredictions > 0)
+                ? (seqResult.totalLoss / seqResult.numPredictions) : 0.0f;
+            sequenceNumPreds[numSequences] = seqResult.numPredictions;
+            numSequences++;
+        }
+        
+        if (numSequences == 0) {
+            break;  // no stories left to train on
+        }
+        
+        for (int m = 0; m < numMaterials; m++) {
+            const MaterialSequence* material = &materials[m];
+            snprintf(sequenceLabels[numSequences], sizeof(sequenceLabels[0]), "%s", material->label);
+            // The loss is computed for every material sequence (not only in printed
+            // batches) to keep a running loss per material task.
+            SequenceLossResult seqResult = processTokenSequence(material->tokens, nullptr,
+                                                                material->leftStartIndex, material->rightEndIndex,
+                                                                material->label, materialBodyLabel(material->task), true,
+                                                                storySlots + m == previewSequence);
+            accumulateGradientsFromLastTrainingStep(numSequences == 0);
+            if (CONFIG_PLE) {
+                addSequenceToBatchUniqueTokens(material->tokens, material->rightEndIndex);
+            }
+            
+            materialCumulativeLoss[material->task] += seqResult.totalLoss;
+            materialCumulativePredictions[material->task] += seqResult.numPredictions;
+            materialSequencesTrained[material->task]++;
+            sequenceAvgLoss[numSequences] = (seqResult.numPredictions > 0)
+                ? (seqResult.totalLoss / seqResult.numPredictions) : 0.0f;
+            sequenceNumPreds[numSequences] = seqResult.numPredictions;
+            numSequences++;
+        }
+        
+        // Per-sequence losses for this batch (after the token preview above)
+        if (shouldPrintThisBatch) {
+            printf("\n--- Per-sequence losses (batch %d) ---\n", batchNumber);
+            for (int s = 0; s < numSequences; s++) {
+                printf("%s: loss %.4f (%d preds)\n", sequenceLabels[s], sequenceAvgLoss[s], sequenceNumPreds[s]);
+            }
+            globalCumulativeLoss += batchTotalLoss;
+            globalCumulativePredictions += batchTotalPredictions;
+        }
+        
+        // Apply optimizer after batch gradient accumulation (averaged over TRAINING_BATCH_SIZE)
+        globalIterationCount++;
+        float currentLR = getLearningRate(globalIterationCount);
+        int batchTokenSize = CONFIG_PLE ? uploadBatchUniqueTokens() : 0;
+        apply_adeamix_optimizer(globalIterationCount, currentLR, batchTokenSize);
+        
+        if (shouldPrintThisBatch) {
+            float batchAvgLoss = (batchTotalPredictions > 0) ? (float)(batchTotalLoss / batchTotalPredictions) : 0.0f;
+            float globalAvgLoss = (globalCumulativePredictions > 0) ? (float)(globalCumulativeLoss / globalCumulativePredictions) : 0.0f;
+            printf("\n==== Batch %d complete (%s) | Batch loss: %.4f (%d preds) | Global loss: %.4f (%lld preds) | Iter %d (lr=%.6f) ====\n",
+                   batchNumber, bookTaskName(bookTask), batchAvgLoss, batchTotalPredictions,
+                   globalAvgLoss, globalCumulativePredictions, globalIterationCount, currentLR);
+            
+            printf("     Running losses:");
+            const char* separator = " ";
+            for (int task = 0; task < NUM_MATERIAL_TASKS; task++) {
+                if (materialCumulativePredictions[task] > 0) {
+                    printf("%s%s %.4f (%lld preds)", separator, materialTaskName((MaterialTask)task),
+                           (float)(materialCumulativeLoss[task] / materialCumulativePredictions[task]),
+                           materialCumulativePredictions[task]);
+                    separator = " | ";
+                }
+            }
+            double elapsed = wallClockSeconds() - trainingStart;
+            double loadingSeconds = dataLoadTiming.fileLoadSeconds + dataLoadTiming.sequenceUploadSeconds;
+            printf("\n     Data loading so far: %d files in %.1f s (incl. %.2f s copying story files to the GPU),"
+                   " %lld sequence copies to the GPU in %.2f s (%.2f%% of the %.0f s since training started)\n",
+                   dataLoadTiming.filesLoaded, dataLoadTiming.fileLoadSeconds, dataLoadTiming.storyFileGpuCopySeconds,
+                   dataLoadTiming.sequencesUploaded, dataLoadTiming.sequenceUploadSeconds,
+                   elapsed > 0.0 ? 100.0 * loadingSeconds / elapsed : 0.0, elapsed);
+        }
+        
+        // Save model weights every SAVE_EVERY_N_ITERATIONS
+        if (globalIterationCount > 0 && globalIterationCount % SAVE_EVERY_N_ITERATIONS == 0) {
+            char saveFilePath[256];
+            snprintf(saveFilePath, sizeof(saveFilePath), MODEL_SAVE_PATH, globalIterationCount);
+            saveModelWeights(saveFilePath, globalIterationCount);
+        }
+        if (globalIterationCount > 0 && globalIterationCount % 64 == 0) {
+            // Rest period after every 64 batches to let GPU cool down
+            printf("Resting for 6 seconds...\n");
+            sleep(6);
+        }
+    }
+    
+    saveFinalModelWeights(globalIterationCount);
+    releaseTrainingHostStorage();
+    materialsCleanup();
+    
+    printf("\n========================================\n");
+    printf("Training Loop Complete\n");
+    printf("Total story files processed: %d\n", stories.nextFileIndex - 1);
+    printf("Total stories processed: %d\n", stories.totalStoriesLoaded);
+    for (int task = 0; task < NUM_MATERIAL_TASKS; task++) {
+        if (materialSequencesTrained[task] > 0) {
+            printf("%s sequences trained: %d\n", materialTaskName((MaterialTask)task), materialSequencesTrained[task]);
+        }
+    }
+    printf("Data loading: %d files in %.1f s (incl. %.2f s copying story files to the GPU), %lld sequence copies to the GPU in %.2f s\n",
+           dataLoadTiming.filesLoaded, dataLoadTiming.fileLoadSeconds, dataLoadTiming.storyFileGpuCopySeconds,
+           dataLoadTiming.sequencesUploaded, dataLoadTiming.sequenceUploadSeconds);
+    printf("Optimizer iterations: %d\n", globalIterationCount);
+    printf("========================================\n\n");
+    
+    return 0;
+}
+
 int runTrainingLoop(void) {
+    if (CONFIG_MIXED_BATCHES) {
+        return runMixedBatchTrainingLoop();
+    }
+    
     printf("\n========================================\n");
     printf("Starting Training Loop\n");
     printf("========================================\n\n");
@@ -630,29 +1057,10 @@ int runTrainingLoop(void) {
             // actually received gradient this batch.
             int batchTokenSize = 0;
             if (CONFIG_PLE) {
-                static char* pleTokenSeen = nullptr;
-                if (pleTokenSeen == nullptr) {
-                    pleTokenSeen = (char*)calloc(vocabSize, sizeof(char));
-                }
-                int uniqueCount = 0;
                 for (int s = batchStart; s < batchEnd; s++) {
-                    int rightEnd = hostRightEndIndices_storage[s];
-                    int base = s * TOKENS_PER_STORY;
-                    for (int pos = 0; pos <= rightEnd; pos++) {
-                        int tok = hostStoryTokens_storage[base + pos];
-                        if (tok >= 0 && tok < vocabSize && !pleTokenSeen[tok]) {
-                            pleTokenSeen[tok] = 1;
-                            unique_seqTokenIndices_batch[uniqueCount++] = tok;
-                        }
-                    }
+                    addSequenceToBatchUniqueTokens(hostStoryTokens_storage + s * TOKENS_PER_STORY, hostRightEndIndices_storage[s]);
                 }
-                // Reset only the flags we set (cheaper than clearing the whole vocab).
-                for (int i = 0; i < uniqueCount; i++) {
-                    pleTokenSeen[unique_seqTokenIndices_batch[i]] = 0;
-                }
-                cudaMemcpy(unique_seqTokenIndices_batch_DEVICE, unique_seqTokenIndices_batch,
-                           uniqueCount * sizeof(int), cudaMemcpyHostToDevice);
-                batchTokenSize = uniqueCount;
+                batchTokenSize = uploadBatchUniqueTokens();
             }
 
             apply_adeamix_optimizer(globalIterationCount, currentLR, batchTokenSize);
@@ -683,37 +1091,8 @@ int runTrainingLoop(void) {
         fileIndex++;
     }
     
-    // Final save if training produced work and last iteration wasn't already a save point
-    if (globalIterationCount > 0 && globalIterationCount % SAVE_EVERY_N_ITERATIONS != 0) {
-        char saveFilePath[256];
-        snprintf(saveFilePath, sizeof(saveFilePath), MODEL_SAVE_PATH, globalIterationCount);
-        printf("Saving final model weights at iteration %d...\n", globalIterationCount);
-        saveModelWeights(saveFilePath, globalIterationCount);
-    }
-    
-    // Cleanup
-    if (hostVocabSoftmax != nullptr) {
-        free(hostVocabSoftmax);
-        hostVocabSoftmax = nullptr;
-    }
-    if (hostRightEndIndices_storage != nullptr) {
-        free(hostRightEndIndices_storage);
-        hostRightEndIndices_storage = nullptr;
-        hostRightEndIndices_count = 0;
-    }
-    if (hostLeftStartIndices_storage != nullptr) {
-        free(hostLeftStartIndices_storage);
-        hostLeftStartIndices_storage = nullptr;
-    }
-    if (hostStoryTokens_storage != nullptr) {
-        free(hostStoryTokens_storage);
-        hostStoryTokens_storage = nullptr;
-    }
-    
-    if (instructActive) {
-        instructCleanup();
-        instructActive = false;
-    }
+    saveFinalModelWeights(globalIterationCount);
+    releaseTrainingHostStorage();
     
     printf("\n========================================\n");
     printf("Training Loop Complete\n");
