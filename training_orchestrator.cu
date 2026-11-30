@@ -32,8 +32,11 @@
 // Base path for tokenized stories
 #define TOKENIZED_STORIES_PATH "../tokenizedStories2"
 
-// Printing frequency: print every N batches (set to 1 to print all)
-#define PRINT_EVERY_N_BATCHES 50
+// Printing frequency: print every N batches (set to 1 to print all).
+// Mixed batches print batches N, 2N, 3N, ...: with N a multiple of 3 every printed batch is
+// a book batch, and with N not a multiple of 9 the printed book task cycles A, B, C
+// (48: batch 48 is A, 96 B, 144 C, 192 A, ...).
+#define PRINT_EVERY_N_BATCHES 48
 
 // Save frequency: save model every N optimizer iterations (100k = 100000)
 #define SAVE_EVERY_N_ITERATIONS 10000
@@ -63,8 +66,10 @@ static int* hostStoryTokens_storage = nullptr;
 // \n), so the instruct tokens themselves are not trained as prediction targets.
 static int* hostLeftStartIndices_storage = nullptr;
 
-// Host-side buffer for softmax scores (for logging predictions)
-static float* hostVocabSoftmax = nullptr;
+// Probability the model gave each position's actual next token (for the loss and the
+// prediction preview), on the device and on the host; maxL floats each, allocated on first use.
+static float* targetProbabilities_DEVICE = nullptr;
+static float* hostTargetProbabilities = nullptr;
 
 // Runtime flag: instruct prepending is active (config enabled AND metadata loaded).
 static bool instructActive = false;
@@ -75,6 +80,18 @@ double wallClockSeconds(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+// For positions 0..L-1, picks the softmax probability of the actual next token
+// (vocabScores_postSoftmax is column-major [vocabSize, L]), so computing a sequence's loss
+// copies L floats to the host instead of the whole [vocabSize, L] softmax.
+__global__ void gatherTargetProbabilities(float* targetProbabilities, const float* vocabScores_postSoftmax,
+                                          const int* seqTokenIndices, int L) {
+    int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= L) {
+        return;
+    }
+    targetProbabilities[pos] = vocabScores_postSoftmax[(size_t)pos * vocabSize + seqTokenIndices[pos + 1]];
 }
 
 // ============================================================================
@@ -406,17 +423,19 @@ static SequenceLossResult processTokenSequence(const int* hostTokens, const int*
     float totalLoss = 0.0f;
     int numPredictions = 0;
     
-    // Compute loss only when requested (avoids costly device-to-host copy every iteration)
+    // Compute loss only when requested
     if (computeLoss) {
         // Token indices on the host (needed for target lookup)
         memcpy(seqTokenIndices, hostTokens, (L + 1) * sizeof(int));
         
-        // Allocate softmax buffer if needed (allocated at maxL capacity)
-        if (hostVocabSoftmax == nullptr) {
-            hostVocabSoftmax = (float*)malloc(vocabSize * maxL * sizeof(float));
+        if (targetProbabilities_DEVICE == nullptr) {
+            cudaMalloc((void**)&targetProbabilities_DEVICE, maxL * sizeof(float));
+            hostTargetProbabilities = (float*)malloc(maxL * sizeof(float));
         }
-        cudaMemcpy(hostVocabSoftmax, vocabScores_postSoftmax_DEVICE, 
-                   vocabSize * L * sizeof(float), cudaMemcpyDeviceToHost);
+        int numBlocks = (L + threadsPerBlock - 1) / threadsPerBlock;
+        gatherTargetProbabilities<<<numBlocks, threadsPerBlock>>>(targetProbabilities_DEVICE, vocabScores_postSoftmax_DEVICE,
+                                                                 seqTokenIndices_DEVICE, L);
+        cudaMemcpy(hostTargetProbabilities, targetProbabilities_DEVICE, L * sizeof(float), cudaMemcpyDeviceToHost);
         
         // Loss and preview cover only the trained region [leftStartIndex, rightEndIndex].
         // Only the first 20 and last 20 positions of that region are printed as a preview.
@@ -442,7 +461,7 @@ static SequenceLossResult processTokenSequence(const int* hostTokens, const int*
                     }
                     int curIdx = seqTokenIndices[pos];
                     int nextIdx = seqTokenIndices[pos + 1];
-                    float p = hostVocabSoftmax[pos * vocabSize + nextIdx];
+                    float p = hostTargetProbabilities[pos];
                     if (p < 0.0001f) p = 0.0001f;
                     char curStr[64];
                     char nextStr[64];
@@ -466,7 +485,7 @@ static SequenceLossResult processTokenSequence(const int* hostTokens, const int*
             
             // Get softmax probability for the correct next token
             // vocabScores_postSoftmax is column-major: column 'pos' starts at pos * vocabSize
-            float correctProb = hostVocabSoftmax[pos * vocabSize + nextTokenIdx];
+            float correctProb = hostTargetProbabilities[pos];
             if (correctProb < 0.0001f) {
                 correctProb = 0.0001f;
             }
@@ -564,9 +583,11 @@ static void saveFinalModelWeights(int globalIterationCount) {
 }
 
 static void releaseTrainingHostStorage(void) {
-    if (hostVocabSoftmax != nullptr) {
-        free(hostVocabSoftmax);
-        hostVocabSoftmax = nullptr;
+    if (hostTargetProbabilities != nullptr) {
+        free(hostTargetProbabilities);
+        cudaFree(targetProbabilities_DEVICE);
+        hostTargetProbabilities = nullptr;
+        targetProbabilities_DEVICE = nullptr;
     }
     if (hostRightEndIndices_storage != nullptr) {
         free(hostRightEndIndices_storage);
@@ -729,7 +750,10 @@ static int runMixedBatchTrainingLoop(void) {
     double globalCumulativeLoss = 0.0;
     long long globalCumulativePredictions = 0;
     
-    // Cumulative loss per material task, over every material sequence trained
+    // Cumulative story writing loss over every story trained, and loss per material task
+    // over every material sequence trained (each loss costs only L floats copied to the host)
+    double storyCumulativeLoss = 0.0;
+    long long storyCumulativePredictions = 0;
     double materialCumulativeLoss[NUM_MATERIAL_TASKS] = {0.0};
     long long materialCumulativePredictions[NUM_MATERIAL_TASKS] = {0};
     int materialSequencesTrained[NUM_MATERIAL_TASKS] = {0};
@@ -750,8 +774,8 @@ static int runMixedBatchTrainingLoop(void) {
             ? materialsNextBookSequences(bookTask, materials + numStorySummaries) : 0;
         int numMaterials = numStorySummaries + numBookMaterials;
         
-        // Determine if we should print this batch (every N batches)
-        bool shouldPrintThisBatch = (globalIterationCount % PRINT_EVERY_N_BATCHES == 0);
+        // Determine if we should print this batch (every N batches, on batch numbers N, 2N, ...)
+        bool shouldPrintThisBatch = (batchNumber % PRINT_EVERY_N_BATCHES == 0);
         
         // The sequence whose token-by-token preview is printed: the last book sequence in book
         // batches; otherwise, in turn, the last story, the story summary and the story reverse summary.
@@ -791,10 +815,10 @@ static int runMixedBatchTrainingLoop(void) {
                 break;
             }
             
-            // Compute loss for every story in a printable batch
+            // Compute loss for every story (for the running story writing loss)
             char* label = sequenceLabels[numSequences];
             snprintf(label, sizeof(sequenceLabels[0]), "Story %d (file %d)", storyIndex, stories.loadedFileIndex);
-            SequenceLossResult seqResult = processStorySequence(storyIndex, label, shouldPrintThisBatch,
+            SequenceLossResult seqResult = processStorySequence(storyIndex, label, true,
                                                                 slot == previewSequence);
             
             // Accumulate gradients (reset on first sequence in batch)
@@ -804,6 +828,8 @@ static int runMixedBatchTrainingLoop(void) {
                                                hostRightEndIndices_storage[storyIndex]);
             }
             
+            storyCumulativeLoss += seqResult.totalLoss;
+            storyCumulativePredictions += seqResult.numPredictions;
             batchTotalLoss += seqResult.totalLoss;
             batchTotalPredictions += seqResult.numPredictions;
             sequenceAvgLoss[numSequences] = (seqResult.numPredictions > 0)
@@ -862,14 +888,14 @@ static int runMixedBatchTrainingLoop(void) {
                    batchNumber, bookTaskName(bookTask), batchAvgLoss, batchTotalPredictions,
                    globalAvgLoss, globalCumulativePredictions, globalIterationCount, currentLR);
             
-            printf("     Running losses:");
-            const char* separator = " ";
+            printf("     Running losses: story writing %.4f (%lld preds)",
+                   storyCumulativePredictions > 0 ? (float)(storyCumulativeLoss / storyCumulativePredictions) : 0.0f,
+                   storyCumulativePredictions);
             for (int task = 0; task < NUM_MATERIAL_TASKS; task++) {
                 if (materialCumulativePredictions[task] > 0) {
-                    printf("%s%s %.4f (%lld preds)", separator, materialTaskName((MaterialTask)task),
+                    printf(" | %s %.4f (%lld preds)", materialTaskName((MaterialTask)task),
                            (float)(materialCumulativeLoss[task] / materialCumulativePredictions[task]),
                            materialCumulativePredictions[task]);
-                    separator = " | ";
                 }
             }
             double elapsed = wallClockSeconds() - trainingStart;
